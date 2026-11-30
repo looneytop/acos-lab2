@@ -71,18 +71,30 @@ void run(Channel& channel, WorkerPool& pool)
 
 int main(int argc, char* argv[])
 {
-    if (argc > 3) {
-        std::fprintf(stderr, "Usage: %s [channel-file [workers]]\n", argv[0]);
+    if (argc > 4) {
+        std::fprintf(stderr, "Usage: %s [channel-file [workers [retention-seconds]]]\n", argv[0]);
         return 1;
     }
     const char* path = argc >= 2 ? argv[1] : "./channel.txt";
     std::size_t workers = 4;
-    if (argc == 3) {
+    if (argc >= 3) {
         const std::string_view value(argv[2]);
         const auto end = value.data() + value.size();
         const auto parsed = std::from_chars(value.data(), end, workers);
         if (parsed.ec != std::errc{} || parsed.ptr != end || workers < 1 || workers > 32) {
             std::fprintf(stderr, "workers must be in 1..32\n");
+            return 1;
+        }
+    }
+
+    int retention_seconds = 120;
+    if (argc == 4) {
+        const std::string_view value(argv[3]);
+        const auto end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, retention_seconds);
+        if (parsed.ec != std::errc{} || parsed.ptr != end ||
+            retention_seconds < 1 || retention_seconds > 86400) {
+            std::fprintf(stderr, "retention-seconds must be in 1..86400\n");
             return 1;
         }
     }
@@ -102,7 +114,7 @@ int main(int argc, char* argv[])
             throw std::system_error(errno, std::generic_category(), "prepare stop signals");
         }
 
-        Channel channel(path);
+        Channel channel(path, std::chrono::seconds(retention_seconds));
         // Workers inherit the mask; only the main thread handles stop signals.
         int error = pthread_sigmask(SIG_BLOCK, &signals, nullptr);
         if (error != 0) {

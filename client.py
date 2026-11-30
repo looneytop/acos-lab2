@@ -8,11 +8,15 @@ import errno
 import fcntl
 import os
 import re
+import signal
 import stat
 import sys
 import time
+from uuid import uuid4
 
-MAX_FILE_BYTES = 1024 * 1024
+MAX_FILE_BYTES = 64 * 1024
+QUEUE_LIMIT = 256
+BATCH_SIZE = 32
 ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
@@ -27,8 +31,7 @@ def file_lock(fd: int, deadline: float, poll: float) -> Iterator[None]:
         if remaining <= 0:
             raise ExchangeError("истекло время ожидания блокировки файла")
         try:
-            # POSIX record lock from byte zero through EOF, including future bytes.
-            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 0, 0, os.SEEK_SET)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
         except OSError as error:
             if error.errno not in (errno.EACCES, errno.EAGAIN):
@@ -37,13 +40,13 @@ def file_lock(fd: int, deadline: float, poll: float) -> Iterator[None]:
     try:
         yield
     finally:
-        fcntl.lockf(fd, fcntl.LOCK_UN, 0, 0, os.SEEK_SET)
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def read_lines(fd: int) -> list[bytes]:
     size = os.fstat(fd).st_size
     if size > MAX_FILE_BYTES:
-        raise ExchangeError("размер общего файла превышает 1 МиБ")
+        raise ExchangeError("размер общего файла превышает 64 КиБ")
 
     data = bytearray()
     while len(data) < size:
@@ -69,80 +72,100 @@ def write_at(fd: int, data: bytes, offset: int) -> None:
         remaining = remaining[written:]
 
 
+@contextmanager
+def finish_write() -> Iterator[None]:
+    # Finish an in-place update before handling Ctrl+C.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
 def enqueue(fd: int, ids: list[str], deadline: float, poll: float) -> float:
     encoded_ids = {request_id.encode("ascii") for request_id in ids}
-    requests = "".join(f"REQUEST {request_id} ping\n" for request_id in ids)
-    payload = requests.encode("ascii")
+    payload = "".join(f"REQUEST {rid} ping\n" for rid in ids).encode("ascii")
+    while time.monotonic() < deadline:
+        with file_lock(fd, deadline, poll):
+            lines = read_lines(fd)
+            for line in lines:
+                fields = line.split()
+                if len(fields) >= 2 and fields[1] in encoded_ids:
+                    raise ExchangeError(
+                        f"ID {fields[1].decode('ascii')} уже используется в файле"
+                    )
 
-    with file_lock(fd, deadline, poll):
-        lines = read_lines(fd)
-        for line in lines:
-            fields = line.split()
-            if (len(fields) >= 2 and fields[0] in (b"REQUEST", b"RESPONSE")
-                    and fields[1] in encoded_ids):
-                request_id = fields[1].decode("ascii")
-                raise ExchangeError(f"ID {request_id} уже используется в файле")
-
-        offset = os.fstat(fd).st_size
-        if offset + len(payload) > MAX_FILE_BYTES:
-            raise ExchangeError("запросы не помещаются в общий файл (лимит 1 МиБ)")
-        write_at(fd, payload, offset)
-        return time.monotonic()
+            offset = os.fstat(fd).st_size
+            if len(lines) + len(ids) <= QUEUE_LIMIT and offset + len(payload) <= MAX_FILE_BYTES:
+                with finish_write():
+                    write_at(fd, payload, offset)
+                return time.monotonic()
+        pause_until(deadline, poll)
+    raise ExchangeError("очередь заполнена: истекло время ожидания свободного места")
 
 
 def consume_responses(
-    fd: int, pending: dict[bytes, str], deadline: float, poll: float
-) -> list[bytes]:
+    fd: int, pending: set[bytes], deadline: float, poll: float
+) -> list[tuple[bytes, bytes, bytes]]:
     received = []
     with file_lock(fd, deadline, poll):
-        lines = read_lines(fd)
         kept = []
         seen = set()
-        for line in lines:
-            if line in pending:
-                if line in seen:
-                    raise ExchangeError(f"дублирующийся ответ для ID {pending[line]}")
-                seen.add(line)
-                received.append(line)
-            else:
-                kept.append(line)
+        for line in read_lines(fd):
+            fields = line.split(b" ")
+            if len(fields) == 3:
+                state, request_id, value = fields
+                terminal = (state == b"RESPONSE" and value == b"pong") or (
+                    state == b"ERROR" and value in (b"BAD_REQUEST", b"SERVER_RESTARTED")
+                )
+                if terminal and request_id in pending and request_id not in seen:
+                    seen.add(request_id)
+                    received.append((state, request_id, value))
+                    continue
+            kept.append(line)
 
         if received:
             # Keep the same inode so both processes continue locking the same file.
             data = b"".join(line + b"\n" for line in kept)
-            write_at(fd, data, 0)
-            os.ftruncate(fd, len(data))
+            with finish_write():
+                write_at(fd, data, 0)
+                os.ftruncate(fd, len(data))
     return received
 
 
-def exchange(fd: int, ids: list[str], timeout: float, poll: float) -> None:
+def pause_until(deadline: float, poll: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(min(poll, remaining))
+
+
+def exchange(fd: int, ids: list[str], timeout: float, poll: float) -> int:
     sent_at = enqueue(fd, ids, time.monotonic() + timeout, poll)
-    pending = {f"RESPONSE {request_id} pong".encode("ascii"): request_id
-               for request_id in ids}
+    pending = {request_id.encode("ascii") for request_id in ids}
     deadline = sent_at + timeout
+    successes = 0
 
     for request_id in ids:
         print(f"→ REQUEST {request_id} ping", flush=True)
 
     while pending:
         if time.monotonic() >= deadline:
-            raise ExchangeError(f"тайм-аут ответа для ID {', '.join(pending.values())}")
+            missing = ", ".join(rid.decode("ascii") for rid in sorted(pending))
+            raise ExchangeError(f"тайм-аут ответа для ID {missing}")
 
-        try:
-            received = consume_responses(fd, pending, deadline, poll)
-        except ExchangeError as error:
-            raise ExchangeError(
-                f"{error}. Ожидаемые ID: {', '.join(pending.values())}"
-            ) from error
-        for line in received:
-            del pending[line]
-            elapsed_ms = (time.monotonic() - sent_at) * 1000
-            print(f"← {line.decode('ascii')} ({elapsed_ms:.1f} мс)", flush=True)
+        for state, request_id, value in consume_responses(fd, pending, deadline, poll):
+            pending.remove(request_id)
+            response = b" ".join((state, request_id, value)).decode("ascii")
+            if state == b"ERROR":
+                print(f"← {response}", file=sys.stderr, flush=True)
+            else:
+                successes += 1
+                elapsed_ms = (time.monotonic() - sent_at) * 1000
+                print(f"← {response} ({elapsed_ms:.1f} мс)", flush=True)
 
-        if not received:
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(poll, remaining))
+        if pending:
+            pause_until(deadline, poll)
+    return successes
 
 
 def positive_int(value: str) -> int:
@@ -157,15 +180,21 @@ def positive_int(value: str) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Клиент ping/pong через общий файл.")
-    parser.add_argument("ids", nargs="*", metavar="ID", help="ID запросов (по умолчанию a1 b2)")
-    parser.add_argument("--file", default="ipc.dat", help="путь к общему файлу")
+    parser.add_argument("ids", nargs="*", metavar="ID", help="явные ID запросов, например a1 b2")
+    parser.add_argument("--count", type=positive_int, help="число запросов со случайными ID (по умолчанию 2)")
+    parser.add_argument("--file", default="channel.txt", help="путь к общему файлу")
     parser.add_argument("--timeout-ms", type=positive_int, default=5000,
                         help="лимит ожидания публикации, затем ответа (по 5000 мс)")
     parser.add_argument("--poll-ms", type=positive_int, default=50,
                         help="интервал проверки файла (50 мс)")
     args = parser.parse_args()
 
-    ids = args.ids or ["a1", "b2"]
+    if args.ids and args.count is not None:
+        parser.error("укажите явные ID либо --count")
+    count = len(args.ids) if args.ids else (args.count or 2)
+    if count > 10_000:
+        parser.error("за один запуск допускается до 10000 запросов")
+    ids = args.ids or [str(uuid4()) for _ in range(count)]
     for request_id in ids:
         if not ID_PATTERN.fullmatch(request_id):
             parser.error(f"недопустимый ID {request_id!r}: используйте 1–64 символа A–Z, a–z, 0–9, _ или -")
@@ -178,7 +207,12 @@ def main() -> int:
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ExchangeError("для обмена нужен обычный файл")
-            exchange(fd, ids, args.timeout_ms / 1000, args.poll_ms / 1000)
+            successes = 0
+            for start in range(0, count, BATCH_SIZE):
+                successes += exchange(
+                    fd, ids[start:start + BATCH_SIZE],
+                    args.timeout_ms / 1000, args.poll_ms / 1000,
+                )
         finally:
             os.close(fd)
     except KeyboardInterrupt:
@@ -188,8 +222,8 @@ def main() -> int:
         print(f"Ошибка ({args.file}): {error}", file=sys.stderr)
         return 1
 
-    print(f"Получено ответов: {len(ids)}/{len(ids)}")
-    return 0
+    print(f"Получено pong: {successes}/{count}")
+    return 0 if successes == count else 1
 
 
 if __name__ == "__main__":

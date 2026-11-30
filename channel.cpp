@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <stdexcept>
 #include <string>
@@ -12,6 +13,7 @@
 #include <system_error>
 #include <unistd.h>
 #include <unordered_set>
+#include <utility>
 
 namespace {
 constexpr std::size_t max_bytes = 64 * 1024;
@@ -75,27 +77,13 @@ void rewind_file(int fd)
     }
 }
 
-[[noreturn]] void bad_line(std::size_t line, const char* reason)
-{
-    throw std::runtime_error("line " + std::to_string(line) + ": " + reason);
-}
+constexpr std::string_view token_chars =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
 
-bool valid_id(std::string_view id)
+bool valid_token(std::string_view token, std::size_t limit)
 {
-    if (id.size() != 36) {
-        return false;
-    }
-    for (std::size_t i = 0; i < id.size(); ++i) {
-        const char c = id[i];
-        if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (c != '-') {
-                return false;
-            }
-        } else if (!(('0' <= c && c <= '9') || ('a' <= c && c <= 'f'))) {
-            return false;
-        }
-    }
-    return true;
+    return !token.empty() && token.size() <= limit &&
+        token.find_first_not_of(token_chars) == std::string_view::npos;
 }
 
 struct Row {
@@ -105,64 +93,50 @@ struct Row {
     std::string_view value;
 };
 
-std::vector<Row> validate_snapshot(std::string_view snapshot)
+std::optional<Row> parse_row(std::string_view line)
 {
-    if (snapshot.size() > max_bytes) {
-        throw std::runtime_error("file exceeds 64 KiB");
+    const auto first_space = line.find(' ');
+    if (first_space == std::string_view::npos) {
+        return std::nullopt;
     }
+    const auto state = line.substr(0, first_space);
+    const auto fields = line.substr(first_space + 1);
+    const auto second_space = fields.find(' ');
+    const auto id = fields.substr(0, second_space);
+    const auto value = second_space == std::string_view::npos
+        ? std::string_view{} : fields.substr(second_space + 1);
+    if (!valid_token(id, 64)) {
+        return std::nullopt;
+    }
+    const bool valid =
+        (state == "REQUEST" && valid_token(value, 32)) ||
+        (state == "PROCESSING" && second_space == std::string_view::npos) ||
+        (state == "RESPONSE" && value == "pong") ||
+        (state == "ERROR" && (value == "BAD_REQUEST" || value == "SERVER_RESTARTED"));
+    return valid ? std::optional<Row>(Row{line, state, id, value}) : std::nullopt;
+}
+
+std::vector<Row> read_rows(std::string_view snapshot)
+{
     std::unordered_set<std::string_view> ids;
     std::vector<Row> rows;
     std::size_t offset = 0;
-    while (offset < snapshot.size()) {
-        const auto number = rows.size() + 1;
-        if (number > max_lines) {
-            bad_line(number, "file exceeds 256 lines");
-        }
+    for (std::size_t number = 1; offset < snapshot.size(); ++number) {
         const auto end = snapshot.find('\n', offset);
         if (end == std::string_view::npos) {
-            bad_line(number, "missing final LF");
+            std::fprintf(stderr, "channel: dropped incomplete line %zu\n", number);
+            break;
         }
-        const auto line = snapshot.substr(offset, end - offset);
-        const auto first_space = line.find(' ');
-        if (first_space == std::string_view::npos) {
-            bad_line(number, "missing ID field");
-        }
-        const auto state = line.substr(0, first_space);
-        const auto fields = line.substr(first_space + 1);
-        const auto second_space = fields.find(' ');
-        const auto id = fields.substr(0, second_space);
-        const auto value = second_space == std::string_view::npos
-            ? std::string_view{} : fields.substr(second_space + 1);
-        if (!valid_id(id)) {
-            bad_line(number, "invalid ID");
-        }
-        if (!ids.insert(id).second) {
-            bad_line(number, "duplicate ID");
-        }
-
-        if (state == "REQUEST") {
-            if (value.empty() || value.size() > 32 ||
-                value.find_first_not_of(
-                    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
-                    != std::string_view::npos) {
-                bad_line(number, "invalid command");
-            }
-        } else if (state == "PROCESSING") {
-            if (second_space != std::string_view::npos) {
-                bad_line(number, "unexpected PROCESSING field");
-            }
-        } else if (state == "RESPONSE") {
-            if (value != "pong") {
-                bad_line(number, "invalid response");
-            }
-        } else if (state == "ERROR") {
-            if (value != "BAD_REQUEST" && value != "SERVER_RESTARTED") {
-                bad_line(number, "invalid error code");
-            }
+        const auto row = parse_row(snapshot.substr(offset, end - offset));
+        if (!row) {
+            std::fprintf(stderr, "channel: dropped invalid line %zu\n", number);
+        } else if (rows.size() == max_lines) {
+            std::fprintf(stderr, "channel: dropped line %zu beyond queue limit\n", number);
+        } else if (!ids.insert(row->id).second) {
+            std::fprintf(stderr, "channel: dropped duplicate ID on line %zu\n", number);
         } else {
-            bad_line(number, "unknown state");
+            rows.push_back(*row);
         }
-        rows.push_back({line, state, id, value});
         offset = end + 1;
     }
     return rows;
@@ -194,7 +168,7 @@ void rewrite_file(int fd, const std::string& snapshot)
     }
 }
 
-std::string read_snapshot(int fd)
+std::optional<std::string> read_snapshot(int fd)
 {
     rewind_file(fd);
     std::string snapshot;
@@ -212,17 +186,18 @@ std::string read_snapshot(int fd)
         }
         snapshot.append(buffer.data(), static_cast<std::size_t>(count));
         if (snapshot.size() > max_bytes) {
-            throw std::runtime_error("file exceeds 64 KiB");
+            return std::nullopt;
         }
     }
     return snapshot;
 }
 } // namespace
 
-Channel::Channel(const char* path)
+Channel::Channel(const char* path, std::chrono::seconds retention)
+    : retention_(retention)
 {
     do {
-        fd_ = open(path, O_RDWR | O_CREAT, 0600);
+        fd_ = open(path, O_RDWR | O_CREAT | O_NONBLOCK, 0600);
     } while (fd_ == -1 && errno == EINTR);
     if (fd_ == -1) {
         fail_io("open");
@@ -253,15 +228,26 @@ std::optional<std::vector<Request>> Channel::exchange(
         return std::nullopt;
     }
     const auto snapshot = read_snapshot(fd_);
-    const auto rows = validate_snapshot(snapshot);
+    if (!snapshot) {
+        if (!oversized_) {
+            std::fprintf(stderr, "channel: file exceeds 64 KiB; waiting for repair\n");
+        }
+        oversized_ = true;
+        return std::nullopt;
+    }
+    oversized_ = false;
+    const auto rows = read_rows(*snapshot);
+    const auto now = Clock::now();
+    decltype(terminal_since_) terminal_since;
     std::vector<Request> requests;
     std::string updated;
-    updated.reserve(snapshot.size());
+    updated.reserve(snapshot->size());
     for (const auto& row : rows) {
         if (row.state == "PROCESSING" && recover) {
             updated += "ERROR ";
             updated += row.id;
             updated += " SERVER_RESTARTED";
+            terminal_since.emplace(row.id, now);
         } else if (row.state == "PROCESSING") {
             const auto result = std::find_if(completed.begin(), completed.end(),
                 [&row](const Result& item) { return item.id == row.id; });
@@ -272,20 +258,26 @@ std::optional<std::vector<Request>> Channel::exchange(
                 updated += row.id;
                 updated += ' ';
                 updated += result->value;
+                terminal_since.emplace(row.id, now);
             }
         } else if (row.state == "REQUEST" && requests.size() < slots) {
             requests.push_back({std::string(row.id), std::string(row.value)});
             updated += "PROCESSING ";
             updated += row.id;
         } else {
+            if (row.state == "RESPONSE" || row.state == "ERROR") {
+                const auto previous = terminal_since_.find(std::string(row.id));
+                const auto since = previous == terminal_since_.end() ? now : previous->second;
+                if (now - since >= retention_) {
+                    continue;
+                }
+                terminal_since.emplace(row.id, since);
+            }
             updated += row.line;
         }
         updated += '\n';
     }
-    const bool changed = updated != snapshot;
-    if (changed) {
-        validate_snapshot(updated);
-    }
+    const bool changed = updated != *snapshot;
     const bool interrupted = stop_requested && *stop_requested;
     if (changed && !interrupted) {
         rewrite_file(fd_, updated);
@@ -296,5 +288,6 @@ std::optional<std::vector<Request>> Channel::exchange(
     if (interrupted) {
         return std::nullopt;
     }
+    terminal_since_ = std::move(terminal_since);
     return requests;
 }
