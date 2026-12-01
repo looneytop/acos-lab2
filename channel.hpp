@@ -11,13 +11,18 @@
 
 class Channel {
 public:
+    struct Exchange {
+        std::vector<Request> requests;
+        std::vector<Result> published;
+    };
+
     Channel(const char* path, std::chrono::seconds retention);
     ~Channel();
 
     Channel(const Channel&) = delete;
     Channel& operator=(const Channel&) = delete;
 
-    std::optional<std::vector<Request>> exchange(
+    std::optional<Exchange> exchange(
         const std::vector<Result>& completed, std::size_t slots, bool recover,
         const volatile std::sig_atomic_t* stop_requested = nullptr);
 

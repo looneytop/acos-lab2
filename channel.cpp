@@ -219,7 +219,7 @@ Channel::~Channel()
     close(fd_);
 }
 
-std::optional<std::vector<Request>> Channel::exchange(
+std::optional<Channel::Exchange> Channel::exchange(
     const std::vector<Result>& completed, std::size_t slots, bool recover,
     const volatile std::sig_atomic_t* stop_requested)
 {
@@ -239,7 +239,7 @@ std::optional<std::vector<Request>> Channel::exchange(
     const auto rows = read_rows(*snapshot);
     const auto now = Clock::now();
     decltype(terminal_since_) terminal_since;
-    std::vector<Request> requests;
+    Exchange exchange;
     std::string updated;
     updated.reserve(snapshot->size());
     for (const auto& row : rows) {
@@ -248,6 +248,7 @@ std::optional<std::vector<Request>> Channel::exchange(
             updated += row.id;
             updated += " SERVER_RESTARTED";
             terminal_since.emplace(row.id, now);
+            exchange.published.push_back({std::string(row.id), false, "SERVER_RESTARTED"});
         } else if (row.state == "PROCESSING") {
             const auto result = std::find_if(completed.begin(), completed.end(),
                 [&row](const Result& item) { return item.id == row.id; });
@@ -259,9 +260,10 @@ std::optional<std::vector<Request>> Channel::exchange(
                 updated += ' ';
                 updated += result->value;
                 terminal_since.emplace(row.id, now);
+                exchange.published.push_back(*result);
             }
-        } else if (row.state == "REQUEST" && requests.size() < slots) {
-            requests.push_back({std::string(row.id), std::string(row.value)});
+        } else if (row.state == "REQUEST" && exchange.requests.size() < slots) {
+            exchange.requests.push_back({std::string(row.id), std::string(row.value)});
             updated += "PROCESSING ";
             updated += row.id;
         } else {
@@ -289,5 +291,5 @@ std::optional<std::vector<Request>> Channel::exchange(
         return std::nullopt;
     }
     terminal_since_ = std::move(terminal_since);
-    return requests;
+    return exchange;
 }

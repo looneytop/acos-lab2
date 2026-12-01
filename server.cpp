@@ -24,6 +24,14 @@ void request_stop(int)
     stop_requested = 1;
 }
 
+void log_responses(const std::vector<Result>& results)
+{
+    for (const auto& result : results) {
+        std::fprintf(stderr, "%s %s %s\n", result.ok ? "RESPONSE" : "ERROR",
+                     result.id.c_str(), result.value.c_str());
+    }
+}
+
 void run(Channel& channel, WorkerPool& pool)
 {
     std::size_t in_flight = 0;
@@ -35,12 +43,15 @@ void run(Channel& channel, WorkerPool& pool)
                        std::make_move_iterator(completed.end()));
         // Сначала разбираем готовые ответы, потом берём новые запросы.
         const auto slots = max_in_flight - (in_flight - pending.size());
-        auto requests = channel.exchange(pending, slots, recover, &stop_requested);
-        if (requests) {
+        auto exchange = channel.exchange(pending, slots, recover, &stop_requested);
+        if (exchange) {
             recover = false;
-            in_flight = in_flight - pending.size() + requests->size();
+            in_flight = in_flight - pending.size() + exchange->requests.size();
             pending.clear();
-            for (auto& request : *requests) {
+            log_responses(exchange->published);
+            for (auto& request : exchange->requests) {
+                std::fprintf(stderr, "REQUEST %s %s\n", request.id.c_str(),
+                             request.command.c_str());
                 pool.submit(std::move(request));
             }
         }
@@ -60,7 +71,8 @@ void run(Channel& channel, WorkerPool& pool)
     using Clock = std::chrono::steady_clock;
     const auto deadline = Clock::now() + std::chrono::seconds(2);
     do {
-        if (channel.exchange(pending, 0, false)) {
+        if (auto exchange = channel.exchange(pending, 0, false)) {
+            log_responses(exchange->published);
             return;
         }
         std::this_thread::sleep_until(std::min(deadline, Clock::now() + poll_interval));
@@ -125,7 +137,9 @@ int main(int argc, char* argv[])
         if (error != 0) {
             throw std::system_error(error, std::generic_category(), "unblock stop signals");
         }
+        std::fprintf(stderr, "Server started: file=%s workers=%zu\n", path, workers);
         run(channel, pool);
+        std::fprintf(stderr, "Server stopped\n");
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s: %s\n", path, error.what());
         return 1;
