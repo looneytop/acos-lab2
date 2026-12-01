@@ -21,6 +21,7 @@ MAKS_BAIT = 64 * 1024
 LIMIT_OCHEREDI = 256
 RAZMER_PAKETA = 32
 id_re = re.compile(r"[A-Za-z0-9_-]{1,64}")
+command_re = re.compile(r"[A-Za-z0-9_-]{1,32}")
 
 
 class ExchangeError(Exception):
@@ -92,9 +93,11 @@ def finish_write() -> Iterator[None]:
         signal.pthread_sigmask(signal.SIG_SETMASK, maska)
 
 
-def enqueue(deskr: int, id_zaprosov: list[str], srok: float, interval: float) -> float:
+def enqueue(
+    deskr: int, id_zaprosov: list[str], srok: float, interval: float, komanda: str = "ping"
+) -> float:
     id_v_baitah = {id_zaprosa.encode("ascii") for id_zaprosa in id_zaprosov}
-    paket = "".join(f"REQUEST {i} ping\n" for i in id_zaprosov).encode("ascii")
+    paket = "".join(f"REQUEST {i} {komanda}\n" for i in id_zaprosov).encode("ascii")
     while time.monotonic() < srok:
         with file_lock(deskr, srok, interval):
             stroki = read_lines(deskr)
@@ -148,14 +151,16 @@ def pause_until(srok: float, interval: float) -> None:
         time.sleep(min(interval, ostatok))
 
 
-def exchange(deskr: int, id_zaprosov: list[str], taimaut: float, interval: float) -> int:
-    vremya_otpravki = enqueue(deskr, id_zaprosov, time.monotonic() + taimaut, interval)
+def exchange(
+    deskr: int, id_zaprosov: list[str], taimaut: float, interval: float, komanda: str = "ping"
+) -> int:
+    vremya_otpravki = enqueue(deskr, id_zaprosov, time.monotonic() + taimaut, interval, komanda)
     zhdem = {id_zaprosa.encode("ascii") for id_zaprosa in id_zaprosov}
     srok = vremya_otpravki + taimaut
     itog = 0
 
     for id_zaprosa in id_zaprosov:
-        print(f"→ REQUEST {id_zaprosa} ping", flush=True)
+        print(f"→ REQUEST {id_zaprosa} {komanda}", flush=True)
 
     while zhdem:
         if time.monotonic() >= srok:
@@ -177,13 +182,15 @@ def exchange(deskr: int, id_zaprosov: list[str], taimaut: float, interval: float
     return itog
 
 
-def run_lan(host: str, port: int, id_zaprosov: list[str], taimaut: float) -> int:
+def run_lan(
+    host: str, port: int, id_zaprosov: list[str], taimaut: float, komanda: str = "ping"
+) -> int:
     itog = 0
     try:
         for id_zaprosa in id_zaprosov:
             nachalo = time.monotonic()
-            print(f"→ REQUEST {id_zaprosa} ping", flush=True)
-            sost, znach = fetch_reply(host, port, id_zaprosa, taimaut)
+            print(f"→ REQUEST {id_zaprosa} {komanda}", flush=True)
+            sost, znach = fetch_reply(host, port, id_zaprosa, taimaut, komanda)
             if sost == "ERROR":
                 print(f"← ERROR {id_zaprosa} {znach}", file=sys.stderr, flush=True)
             else:
@@ -218,6 +225,7 @@ def main() -> int:
     razbor.add_argument("--host", help="IP или имя Linux-сервера в локальной сети")
     razbor.add_argument("--port", type=positive_int, default=8765, help="TCP-порт сервера")
     razbor.add_argument("--file", default="channel.txt", help="путь к общему файлу")
+    razbor.add_argument("--command", default="ping", help="команда запроса (по умолчанию ping)")
     razbor.add_argument("--timeout-ms", type=positive_int, default=5000,
                         help="лимит ожидания публикации, затем ответа (по 5000 мс)")
     razbor.add_argument("--poll-ms", type=positive_int, default=50,
@@ -225,6 +233,8 @@ def main() -> int:
     param = razbor.parse_args()
     if param.port > 65535:
         razbor.error("порт должен быть в диапазоне от 1 до 65535")
+    if not command_re.fullmatch(param.command):
+        razbor.error("команда должна содержать 1–32 символа A–Z, a–z, 0–9, _ или -")
 
     if param.ids and param.count is not None:
         razbor.error("укажите явные ID либо --count")
@@ -239,7 +249,7 @@ def main() -> int:
         razbor.error("ID запросов должны быть уникальными в пределах одного запуска")
 
     if param.host:
-        return run_lan(param.host, param.port, id_zaprosov, param.timeout_ms / 1000)
+        return run_lan(param.host, param.port, id_zaprosov, param.timeout_ms / 1000, param.command)
     if os.name != "posix":
         razbor.error("для сетевого режима укажите --host IP_СЕРВЕРА")
 
@@ -252,7 +262,7 @@ def main() -> int:
             for nachalo in range(0, podcht, RAZMER_PAKETA):
                 itog += exchange(
                     deskr, id_zaprosov[nachalo:nachalo + RAZMER_PAKETA],
-                    param.timeout_ms / 1000, param.poll_ms / 1000,
+                    param.timeout_ms / 1000, param.poll_ms / 1000, param.command,
                 )
         finally:
             os.close(deskr)

@@ -24,7 +24,9 @@ def read_line(sock: socket.socket, srok: float) -> bytes:
     raise ValueError("слишком длинная строка")
 
 
-def fetch_reply(host: str, port: int, id_zaprosa: str, taimaut: float) -> tuple[str, str]:
+def fetch_reply(
+    host: str, port: int, id_zaprosa: str, taimaut: float, komanda: str = "ping"
+) -> tuple[str, str]:
     srok = time.monotonic() + taimaut
     kod_id = id_zaprosa.encode("ascii")
     with socket.create_connection((host, port), timeout=taimaut) as sock:
@@ -32,7 +34,7 @@ def fetch_reply(host: str, port: int, id_zaprosa: str, taimaut: float) -> tuple[
         if ostatok <= 0:
             raise TimeoutError("истекло время подключения")
         sock.settimeout(ostatok)
-        sock.sendall(b"REQUEST " + kod_id + b" ping\n")
+        sock.sendall(b"REQUEST " + kod_id + b" " + komanda.encode("ascii") + b"\n")
         otvet = read_line(sock, srok)
 
     polya = otvet.split(b" ")

@@ -29,8 +29,8 @@ class ClientWindow:
         self.ostanavlivaem = False
 
         okno.title("Ping / Pong")
-        okno.geometry("650x500")
-        okno.minsize(540, 375)
+        okno.geometry("650x535")
+        okno.minsize(540, 410)
         okno.protocol("WM_DELETE_WINDOW", self.close)
 
         self.fayl = tk.StringVar(value=fayl)
@@ -38,12 +38,13 @@ class ClientWindow:
         self.port = tk.StringVar(value=str(port))
         self.podcht = tk.StringVar(value="2")
         self.id_zaprosov = tk.StringVar()
+        self.komanda = tk.StringVar(value="ping")
         self.sost = tk.StringVar(value="Готов к запуску")
 
         panelka = ttk.Frame(okno, padding=20)
         panelka.pack(fill="both", expand=True)
         panelka.columnconfigure(1, weight=1)
-        panelka.rowconfigure(6, weight=1)
+        panelka.rowconfigure(7, weight=1)
 
         ttk.Label(panelka, text="Ping / Pong", font=("TkDefaultFont", 20, "bold")).grid(
             row=0, column=0, columnspan=3, sticky="w", pady=(0, 15)
@@ -72,19 +73,23 @@ class ClientWindow:
             row=5, column=1, columnspan=2, sticky="w", pady=(3, 10)
         )
 
+        ttk.Label(panelka, text="Команда").grid(row=6, column=0, sticky="w", pady=(0, 10))
+        self.pole_komandy = ttk.Entry(panelka, textvariable=self.komanda)
+        self.pole_komandy.grid(row=6, column=1, columnspan=2, sticky="ew", pady=(0, 10))
+
         self.zhurnal = ScrolledText(
             panelka, wrap="word", height=10, font="TkFixedFont",
             background="#f5f7fa", foreground="#17263a", padx=10, pady=8,
             relief="flat", highlightthickness=1, highlightbackground="#d6dde5",
             highlightcolor="#808fa3", state="disabled",
         )
-        self.zhurnal.grid(row=6, column=0, columnspan=3, sticky="nsew")
+        self.zhurnal.grid(row=7, column=0, columnspan=3, sticky="nsew")
         self.zhurnal.tag_configure("request", foreground="#365581")
         self.zhurnal.tag_configure("response", foreground="#176946")
         self.zhurnal.tag_configure("error", foreground="#aa3036")
 
         nizhnyaya_panel = ttk.Frame(panelka)
-        nizhnyaya_panel.grid(row=7, column=0, columnspan=3, sticky="ew", pady=(12, 0))
+        nizhnyaya_panel.grid(row=8, column=0, columnspan=3, sticky="ew", pady=(12, 0))
         ttk.Label(nizhnyaya_panel, textvariable=self.sost).pack(side="left")
         self.knopka_stop = ttk.Button(nizhnyaya_panel, text="Остановить", command=self.stop)
         self.knopka_stop.pack(side="right")
@@ -103,7 +108,7 @@ class ClientWindow:
     def refresh_controls(self, *_args) -> None:
         zanyat = self.protsess is not None
         setevoy = bool(self.server_ip.get().strip())
-        for element in (self.pole_ip, self.pole_id, self.knopka_start):
+        for element in (self.pole_ip, self.pole_id, self.pole_komandy, self.knopka_start):
             element.configure(state="disabled" if zanyat else "normal")
         for element in (self.pole_fayla, self.knopka_obzor):
             element.configure(state="disabled" if zanyat or setevoy else "normal")
@@ -113,6 +118,11 @@ class ClientWindow:
 
     def start(self) -> None:
         if self.protsess is not None:
+            return
+
+        komanda_zaprosa = self.komanda.get().strip()
+        if not komanda_zaprosa:
+            self.sost.set("Введите команду")
             return
 
         adres = self.server_ip.get().strip()
@@ -145,13 +155,10 @@ class ClientWindow:
                 return
             komanda = ["--count", str(podcht)]
 
-        self.zhurnal.configure(state="normal")
-        self.zhurnal.delete("1.0", "end")
-        self.zhurnal.configure(state="disabled")
-
         try:
             protsess = subprocess.Popen(
-                [sys.executable, "-X", "utf8", "-u", str(PUT_KLIENTA), *rezhim, *komanda],
+                [sys.executable, "-X", "utf8", "-u", str(PUT_KLIENTA), *rezhim,
+                 f"--command={komanda_zaprosa}", *komanda],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 encoding="utf-8",

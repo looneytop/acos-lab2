@@ -1,6 +1,9 @@
 #include "worker_pool.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -81,7 +84,11 @@ void WorkerPool::run() {
 }
 
 Result WorkerPool::handle(const Request& request) {
-    if (request.command == "ping") {
+    constexpr std::string_view ping = "ping";
+    if (std::equal(request.command.begin(), request.command.end(), ping.begin(), ping.end(),
+                   [](unsigned char actual, char expected) {
+                       return std::tolower(actual) == expected;
+                   })) {
         return Result{request.id, true, "pong"};
     }
     return Result{request.id, false, "BAD_REQUEST"};

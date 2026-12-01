@@ -22,13 +22,13 @@ READ_TIMEOUT = 3.0
 EXCHANGE_TIMEOUT = 4.0
 
 
-def exchange_file(path: Path, request_id: bytes) -> bytes:
+def exchange_file(path: Path, request_id: bytes, command: bytes = b"ping") -> bytes:
     deadline = time.monotonic() + EXCHANGE_TIMEOUT
     fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ExchangeError("channel is not a regular file")
-        enqueue(fd, [request_id.decode("ascii")], deadline, POLL)
+        enqueue(fd, [request_id.decode("ascii")], deadline, POLL, command.decode("ascii"))
         while time.monotonic() < deadline:
             for reply in consume_responses(fd, {request_id}, deadline, POLL):
                 return b" ".join(reply)
@@ -55,12 +55,12 @@ class Handler(socketserver.BaseRequestHandler):
             self.reply(b"ERROR - BAD_REQUEST")
             return
         _, request_id, command = parts
-        if command != b"ping":
+        if command.lower() != b"ping":
             self.reply(b"ERROR " + request_id + b" BAD_REQUEST")
             return
 
         try:
-            result = exchange_file(self.server.channel, request_id)
+            result = exchange_file(self.server.channel, request_id, command)
         except IdInUse:
             result = b"ERROR " + request_id + b" ID_IN_USE"
         except ExchangeTimeout:
