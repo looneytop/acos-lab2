@@ -1,0 +1,4 @@
+/.build/
+/server
+/channel.txt
+__pycache__/

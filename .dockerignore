@@ -1,0 +1,10 @@
+*
+!Dockerfile
+!server.cpp
+!channel.cpp
+!channel.hpp
+!worker_pool.cpp
+!worker_pool.hpp
+!lan_server.py
+!lan_protocol.py
+!client.py

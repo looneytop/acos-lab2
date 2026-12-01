@@ -33,7 +33,7 @@ void run(Channel& channel, WorkerPool& pool)
         auto completed = pool.take_completed();
         pending.insert(pending.end(), std::make_move_iterator(completed.begin()),
                        std::make_move_iterator(completed.end()));
-        // The exchange publishes or discards pending results before claiming new work.
+        // Сначала разбираем готовые ответы, потом берём новые запросы.
         const auto slots = max_in_flight - (in_flight - pending.size());
         auto requests = channel.exchange(pending, slots, recover, &stop_requested);
         if (requests) {
@@ -67,7 +67,7 @@ void run(Channel& channel, WorkerPool& pool)
     } while (Clock::now() < deadline);
     throw std::runtime_error("channel remained locked: could not publish final results");
 }
-} // namespace
+}
 
 int main(int argc, char* argv[])
 {
@@ -115,7 +115,7 @@ int main(int argc, char* argv[])
         }
 
         Channel channel(path, std::chrono::seconds(retention_seconds));
-        // Workers inherit the mask; only the main thread handles stop signals.
+        // Сигнал остановки обрабатывает только главный поток.
         int error = pthread_sigmask(SIG_BLOCK, &signals, nullptr);
         if (error != 0) {
             throw std::system_error(error, std::generic_category(), "block stop signals");

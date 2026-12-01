@@ -146,7 +146,7 @@ void rewrite_file(int fd, const std::string& snapshot)
 {
     rewind_file(fd);
 
-    // Once writing starts, finish even after a stop signal.
+    // Если начали запись, дописываем файл до конца даже при остановке.
     std::size_t offset = 0;
     while (offset < snapshot.size()) {
         const auto count = write(fd, snapshot.data() + offset, snapshot.size() - offset);
@@ -191,7 +191,7 @@ std::optional<std::string> read_snapshot(int fd)
     }
     return snapshot;
 }
-} // namespace
+}
 
 Channel::Channel(const char* path, std::chrono::seconds retention)
     : retention_(retention)
